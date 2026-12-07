@@ -1,399 +1,364 @@
-#!/bin/bash
+#!/usr/bin/env bash
+
+# Trabalho de Shell Script - Tarefas Administrativas
+# Autores: Silvy e Taiane  
 #
-# Trabalho de Shell Script - tarefas administrativas
-# Nome: ______________________________
-#
-# O script pergunta (s/n) qual tarefa o usuário quer executar:
-#   a) organizar os arquivos de um diretório por extensão
-#   b) contar os arquivos de cada pasta criada na (a)
-#   c) listar os tamanhos em ordem decrescente (também depende da (a))
-#   d) backup de um diretório, com relatório
-#   e) consumo de recursos por usuário, gravado em um log
-#
-# Como rodar:
-#   chmod +x trabalho_admin.sh
-#   ./trabalho_admin.sh          (a tarefa e funciona melhor com sudo)
-#
-# O que foi lido no man para fazer o trabalho:
-#   man mkdir    -> -p (não dá erro se a pasta já existe)
-#   man find     -> -maxdepth, -mindepth, -type f, -print0, -printf
-#   man mv       -> uso do "--" para nomes que começam com "-"
-#   man wc       -> -l (conta linhas)
-#   man sort     -> -n (numérico), -r (decrescente), -z
-#   man stat     -> -c com %U (dono), %w (criação) e %y (modificação)
+# Referências consultadas no manual (man):
+#   man find     -> -mindepth, -maxdepth, -type f, -printf, -print0
+#   man stat     -> -c %U (dono), %w (criação/birth), %y (modificação)
+#   man du       -> -s (resumo total), -k (tamanho em kilobytes)
+#   man ps       -> -u (filtro por usuário), -o rss=,pmem= (memória sem cabeçalho)
+#   man 5 passwd -> estrutura dos campos separados por ':' (usuário, UID, home)
+#   man mkdir    -> -p (cria a pasta sem erro se ela já existir)
+#   man mv       -> -- (nomes de arquivo que começam com '-')
 #   man cp       -> -p (mantém data e permissões)
-#   man test     -> -d -f -r -w -e
-#   man 5 passwd -> campos do /etc/passwd (3 = UID, 6 = home)
-#   man ps       -> -u e -o rss=,pmem=
+#   man sort     -> -n (numérico), -r (decrescente), -z (separador nulo)
+#   man wc       -> -c (conta caracteres)
 #   man id       -> -Gn (nomes dos grupos)
-#   man du       -> -s e -k
-#   man awk, man date, man tee, man realpath
+#   man awk      -> -F (separador de campos), -v (passa variável)
+#   man date     -> formato +%d/%m/%Y %H:%M:%S
+#   man tee      -> -a (acrescenta no log sem apagar o que já tem)
+#   man realpath -> -m (aceita caminho que ainda não existe)
+#   man test     -> -d -f -r -w -e (testes de arquivo e diretório)
 
-# ---------------------------------------------------------------
-# variáveis globais
-# ---------------------------------------------------------------
+set -o pipefail
 
-# as tarefas b e c só rodam se a (a) já tiver sido feita
-ATIVIDADE_A_FEITA=0
-DIR_ORGANIZADO=""
+# Configurações globais
+FEZ_A=0
+DIR_ORG=""
+readonly PASTAS=("pdfs" "txts" "imagens")
 
-# pastas que a tarefa a cria dentro do diretório escolhido
-PASTAS=(pdfs txts imagens)
+# Define o UID mínimo para listar usuários na tarefa (e).
+# Padrão 1000 ignora contas de sistema/daemons. Altere para 0 para listar todos do /etc/passwd.
+readonly UID_MINIMO=1000
 
-# log da tarefa e (se não der pra escrever em /var/log vai pra pasta atual)
-LOG_PADRAO="/var/log/monitoramento_usuarios.log"
-LOG_LOCAL="./monitoramento_usuarios.log"
+readonly LOG_SISTEMA="/var/log/monitoramento_usuarios.log"
+readonly LOG_LOCAL="./monitoramento_usuarios.log"
 
-# só entram no monitoramento usuários com UID >= 1000 (usuários "de verdade")
-UID_MINIMO=${UID_MINIMO:-1000}
-
-
-# ---------------------------------------------------------------
-# funções auxiliares
-# ---------------------------------------------------------------
-
-# faz uma pergunta s/n e repete até a resposta ser válida
-# retorna 0 se for sim e 1 se for não
+# Valida respostas s/n e trata encerramento de entrada (Ctrl+D)
 perguntar() {
+    local prompt="$1"
     local resp
     while true; do
-        read -r -p "$1 (s/n): " resp || { echo; echo "Entrada encerrada, saindo."; exit 1; }
+        read -r -p "$prompt (s/n): " resp || { echo ""; echo "Entrada encerrada."; exit 1; }
         case "${resp,,}" in
-            s|sim)       return 0 ;;
-            n|nao|não)   return 1 ;;
-            *)           echo "  Responda apenas com s ou n." ;;
+            s|sim)     return 0 ;;
+            n|nao|não) return 1 ;;
+            *)         echo "Responda apenas com s ou n." ;;
         esac
     done
 }
 
-# devolve a data de criação do arquivo.
-# alguns sistemas de arquivos não guardam essa data (o stat mostra "-"),
-# nesse caso uso a data da última modificação e aviso ao lado
-data_criacao() {
-    local nasc
-    nasc=$(stat -c %w -- "$1" 2>/dev/null)
-    if [ -z "$nasc" ] || [ "$nasc" = "-" ]; then
-        echo "$(stat -c %y -- "$1" 2>/dev/null | cut -d. -f1) (modif.)"
-    else
-        echo "$nasc" | cut -d. -f1
+# Completa o texto com espaços até a largura pedida, contando caracteres
+# (o printf conta bytes e desalinha a tabela quando tem acento)
+pad() {
+    local texto="$1"
+    local largura="$2"
+    local tam=${#texto}
+    printf "%s" "$texto"
+    if [ "$tam" -lt "$largura" ]; then
+        printf "%*s" $((largura - tam)) ""
     fi
 }
 
-
-# completa o texto com espaços até a largura pedida.
-# o printf %-30s conta bytes, então com acento (ção, é...) a coluna desalinha;
-# aqui uso ${#1}, que conta caracteres
-preencher() {
-    local texto="$1" largura="$2" falta
-    falta=$((largura - ${#texto}))
-    [ "$falta" -lt 0 ] && falta=0
-    printf '%s%*s' "$texto" "$falta" ""
-}
-
-
-# ---------------------------------------------------------------
-# a) organizar arquivos por extensão
-# ---------------------------------------------------------------
+# a) Organizar arquivos por extensão
 tarefa_a() {
-    local dir arq nome destino pasta
+    local dir p arq nome destino
     local movidos=0 ignorados=0 repetidos=0
 
     read -r -p "Diretório que será organizado: " dir
-    dir="${dir/#\~/$HOME}"     # o read não expande o ~, então troco na mão
-    dir="${dir%/}"
+    dir="${dir/#\~/$HOME}"
 
     if [ ! -d "$dir" ]; then
-        echo "Erro: '$dir' não existe ou não é um diretório."
-        return 1
-    fi
-    if [ ! -w "$dir" ]; then
-        echo "Erro: sem permissão de escrita em '$dir'."
+        echo "Erro: diretório '$dir' não encontrado." >&2
         return 1
     fi
 
-    for pasta in "${PASTAS[@]}"; do
-        mkdir -p "$dir/$pasta" || { echo "Erro ao criar $dir/$pasta"; return 1; }
+    if [ ! -w "$dir" ]; then
+        echo "Erro: sem permissão de escrita em '$dir'." >&2
+        return 1
+    fi
+
+    for p in "${PASTAS[@]}"; do
+        mkdir -p "$dir/$p" || { echo "Erro ao criar subpasta '$dir/$p'." >&2; return 1; }
     done
 
-    # olho só os arquivos que estão direto no diretório (maxdepth 1),
-    # assim não mexo em subpastas nem no que já foi organizado antes
-    while IFS= read -r -d '' arq; do
+    # nullglob evita iterar sobre o padrão literal caso o diretório esteja vazio
+    shopt -s nullglob
+    for arq in "$dir"/*; do
+        [ -f "$arq" ] || continue
         nome=$(basename "$arq")
 
         case "${nome,,}" in
-            *.pdf)                destino="pdfs" ;;
-            *.txt)                destino="txts" ;;
-            *.jpg|*.jpeg|*.png)   destino="imagens" ;;
-            *)                    ignorados=$((ignorados + 1)); continue ;;
+            *.pdf)
+                destino="pdfs" ;;
+            *.txt)
+                destino="txts" ;;
+            *.jpg|*.jpeg|*.png)
+                destino="imagens" ;;
+            *)
+                ignorados=$((ignorados + 1))
+                continue ;;
         esac
 
         if [ -e "$dir/$destino/$nome" ]; then
-            echo "  aviso: '$nome' já existe em $destino/, deixei onde estava."
+            echo "Aviso: '$nome' já existe em $destino/, não foi movido."
             repetidos=$((repetidos + 1))
-            continue
-        fi
-
-        if mv -- "$arq" "$dir/$destino/"; then
-            movidos=$((movidos + 1))
         else
-            echo "  erro ao mover '$nome'"
+            if mv -- "$arq" "$dir/$destino/"; then
+                movidos=$((movidos + 1))
+            else
+                echo "Erro: falha ao mover '$nome'." >&2
+            fi
         fi
-    done < <(find "$dir" -maxdepth 1 -type f -print0)
+    done
+    shopt -u nullglob
 
-    echo
-    echo "Organização concluída em $dir"
-    echo "  arquivos movidos:            $movidos"
-    echo "  de outros tipos (ficaram):   $ignorados"
-    echo "  não movidos (nome repetido): $repetidos"
+    echo ""
+    echo "Organização concluída!"
+    echo "Movidos: $movidos | Ignorados: $ignorados | Repetidos: $repetidos"
 
-    ATIVIDADE_A_FEITA=1
-    DIR_ORGANIZADO="$dir"
+    FEZ_A=1
+    DIR_ORG="$dir"
 }
 
-
-# ---------------------------------------------------------------
-# b) quantidade de arquivos em cada pasta
-# ---------------------------------------------------------------
+# b) Contar arquivos em cada subpasta criada na tarefa (a)
 tarefa_b() {
-    local pasta qtd total=0 sobra
+    local p qtd sobra
+    local total=0
 
-    echo "Arquivos em cada pasta de $DIR_ORGANIZADO:"
-    for pasta in "${PASTAS[@]}"; do
-        qtd=$(find "$DIR_ORGANIZADO/$pasta" -maxdepth 1 -type f | wc -l)
-        printf "  %-10s %d\n" "$pasta" "$qtd"
+    echo "Quantidade de arquivos em $DIR_ORG:"
+
+    for p in "${PASTAS[@]}"; do
+        # imprime um '.' por arquivo e o wc -c conta os pontos
+        qtd=$(find "$DIR_ORG/$p" -maxdepth 1 -type f -printf . 2>/dev/null | wc -c)
+        printf "  %-10s %d\n" "$p:" "$qtd"
         total=$((total + qtd))
     done
-    echo "  ----------------"
-    printf "  %-10s %d\n" "total" "$total"
 
-    # o que sobrou solto no diretório (extensões que não são tratadas)
-    sobra=$(find "$DIR_ORGANIZADO" -maxdepth 1 -type f | wc -l)
-    echo "  (e mais $sobra arquivo(s) de outros tipos no diretório principal)"
+    echo "  ----------------"
+    printf "  %-10s %d\n" "Total:" "$total"
+
+    sobra=$(find "$DIR_ORG" -maxdepth 1 -type f -printf . 2>/dev/null | wc -c)
+    echo "Arquivos de outros tipos na raiz: $sobra"
 }
 
-
-# ---------------------------------------------------------------
-# c) tamanhos em ordem decrescente
-# ---------------------------------------------------------------
+# c) Listar arquivos organizados em ordem decrescente de tamanho
 tarefa_c() {
-    local pasta lista tam caminho kb
-    local pastas=()
+    local pastas_busca=() p
+    local encontrou=0
+    local linha tam caminho kb nome_rel
 
-    for pasta in "${PASTAS[@]}"; do
-        pastas+=("$DIR_ORGANIZADO/$pasta")
+    echo "Arquivos organizados (maior para menor):"
+
+    for p in "${PASTAS[@]}"; do
+        [ -d "$DIR_ORG/$p" ] && pastas_busca+=("$DIR_ORG/$p")
     done
 
-    # %s = tamanho em bytes, %p = caminho. o tamanho vem primeiro pro sort -n funcionar
-    lista=$(find "${pastas[@]}" -maxdepth 1 -type f -printf '%s\t%p\n' | sort -nr)
-
-    if [ -z "$lista" ]; then
-        echo "Não há arquivos nas pastas organizadas."
-        return 0
+    if [ "${#pastas_busca[@]}" -eq 0 ]; then
+        echo "Nenhuma pasta organizada encontrada."
+        return
     fi
 
-    echo "Arquivos organizados, do maior para o menor:"
-    while IFS=$'\t' read -r tam caminho; do
-        kb=$(awk -v t="$tam" 'BEGIN { printf "%.1f", t / 1024 }')
-        printf "  %12d bytes  (%9s KB)  %s\n" "$tam" "$kb" "${caminho#"$DIR_ORGANIZADO"/}"
-    done <<< "$lista"
+    # separa os registros com \0 para aguentar nomes com espaço
+    while IFS= read -r -d '' linha; do
+        encontrou=1
+        tam="${linha%% *}"
+        caminho="${linha#* }"
+        kb=$((tam / 1024))
+        nome_rel="${caminho#"$DIR_ORG"/}"
+        printf "  %10d bytes (%6d KB) - %s\n" "$tam" "$kb" "$nome_rel"
+    done < <(find "${pastas_busca[@]}" -type f -printf "%s %p\0" 2>/dev/null | sort -z -nr)
+
+    if [ "$encontrou" -eq 0 ]; then
+        echo "Nenhum arquivo encontrado nas pastas."
+    fi
 }
 
-
-# -------------------------------------------------------------
-# d) backup com relatório
-# --------------------------------------------------------------
+# d) Backup de diretório com relatório detalhado
 tarefa_d() {
-    local origem destino relatorio arq nome dono criacao motivo erro status
-    local itens=() copiados=0 falhas=0
+    local origem destino relatorio
+    local caminho nome dono data_arq status erro_cp
+    local copiados=0 falhas=0
 
     read -r -p "Diretório de origem: " origem
     read -r -p "Diretório de destino (backup): " destino
-    origem="${origem/#\~/$HOME}"; origem="${origem%/}"
-    destino="${destino/#\~/$HOME}"; destino="${destino%/}"
+    origem="${origem/#\~/$HOME}"
+    destino="${destino/#\~/$HOME}"
 
-    if [ ! -d "$origem" ]; then
-        echo "Erro: origem '$origem' não existe ou não é um diretório."
+    if [ ! -d "$origem" ] || [ ! -r "$origem" ]; then
+        echo "Erro: diretório de origem inválido ou sem permissão de leitura." >&2
         return 1
     fi
-    if [ ! -r "$origem" ]; then
-        echo "Erro: sem permissão de leitura na origem."
-        return 1
-    fi
+
     if [ -z "$destino" ]; then
-        echo "Erro: o destino não foi informado."
-        return 1
-    fi
-    if [ ! -d "$destino" ]; then
-        echo "O destino não existe, vou criar '$destino'."
-        mkdir -p "$destino" || { echo "Erro: não consegui criar o destino."; return 1; }
-    fi
-    if [ "$(realpath "$origem")" = "$(realpath "$destino")" ]; then
-        echo "Erro: origem e destino são o mesmo diretório."
+        echo "Erro: informe o diretório de destino." >&2
         return 1
     fi
 
-    read -r -p "Nome do relatório (ENTER para um nome automático): " relatorio
+    # compara os caminhos reais (./dir e dir são o mesmo lugar)
+    if [ "$(realpath -m "$origem")" = "$(realpath -m "$destino")" ]; then
+        echo "Erro: origem e destino não podem ser iguais." >&2
+        return 1
+    fi
+
+    if [ ! -d "$destino" ]; then
+        echo "Criando diretório de destino '$destino'..."
+        mkdir -p "$destino" || { echo "Erro ao criar destino." >&2; return 1; }
+    fi
+
+    # o relatório fica na pasta atual (e não no destino), assim ele é gerado
+    # mesmo que o destino não aceite escrita
+    read -r -p "Nome do arquivo de relatório (ENTER para nome automático): " relatorio
     if [ -z "$relatorio" ]; then
         relatorio="relatorio_backup_$(date +%Y%m%d_%H%M%S).txt"
     fi
 
-    # monto a lista antes de criar o relatório, pra ele não entrar no backup
-    # caso eu esteja dentro do diretório de origem
-    while IFS= read -r -d '' arq; do
-        itens+=("$arq")
-    done < <(find "$origem" -mindepth 1 -maxdepth 1 -print0 | sort -z)
-
     {
         echo "RELATÓRIO DE BACKUP"
-        echo "Gerado em: $(date '+%d/%m/%Y %H:%M:%S')"
-        echo "Origem:    $origem"
-        echo "Destino:   $destino"
-        echo "Obs: (modif.) = o sistema de arquivos não guarda a data de criação,"
-        echo "     então foi usada a data da última modificação."
-        echo
-        echo "$(preencher "ARQUIVO" 30) | $(preencher "CRIAÇÃO" 32) | $(preencher "DONO" 12) | SITUAÇÃO"
-        printf -- "-%.0s" {1..100}; echo
-    } > "$relatorio" || { echo "Erro: não consegui criar o relatório '$relatorio'."; return 1; }
+        echo "Data: $(date '+%d/%m/%Y %H:%M:%S')"
+        echo "Origem: $origem | Destino: $destino"
+        echo "Obs.: Quando a data de criação não está disponível no sistema de arquivos, exibe-se a data de modificação."
+        echo "--------------------------------------------------------------------------------"
+        echo "$(pad "ARQUIVO" 25) | $(pad "CRIAÇÃO" 20) | $(pad "DONO" 12) | STATUS"
+        echo "--------------------------------------------------------------------------------"
+    } > "$relatorio" || { echo "Erro: não foi possível criar o relatório em '$relatorio'." >&2; return 1; }
 
-    for arq in "${itens[@]}"; do
-        nome=$(basename "$arq")
-        dono=$(stat -c %U -- "$arq" 2>/dev/null)
-        criacao=$(data_criacao "$arq")
-        motivo=""
+    # lista tudo da origem, inclusive os arquivos ocultos
+    while IFS= read -r -d '' caminho; do
+        nome=$(basename "$caminho")
 
-        # testo os motivos de falha antes de tentar copiar
-        if [ ! -f "$arq" ]; then
-            motivo="não é arquivo regular (diretório ou arquivo especial)"
-        elif [ ! -r "$arq" ]; then
-            motivo="sem permissão de leitura"
-        elif [ ! -w "$destino" ]; then
-            motivo="destino sem permissão de escrita"
-        else
-            # se mesmo assim o cp falhar (disco cheio etc.) guardo a mensagem dele
-            erro=$(cp -p -- "$arq" "$destino/" 2>&1) || motivo="falha no cp: $erro"
+        # não copia o próprio relatório se ele estiver dentro da origem
+        [ "$(realpath -m "$caminho")" = "$(realpath -m "$relatorio")" ] && continue
+
+        dono=$(stat -c %U "$caminho" 2>/dev/null || echo "desconhecido")
+
+        data_arq=$(stat -c %w "$caminho" 2>/dev/null | cut -d'.' -f1)
+        if [ -z "$data_arq" ] || [ "$data_arq" = "-" ]; then
+            data_arq=$(stat -c %y "$caminho" 2>/dev/null | cut -d'.' -f1)
         fi
+        [ -z "$data_arq" ] && data_arq="N/A"
 
-        if [ -z "$motivo" ]; then
-            status="copiado"
+        if [ ! -f "$caminho" ]; then
+            status="Não copiado (não é arquivo comum)"
+            falhas=$((falhas + 1))
+        elif [ ! -r "$caminho" ]; then
+            status="Não copiado (sem permissão de leitura)"
+            falhas=$((falhas + 1))
+        elif [ ! -w "$destino" ]; then
+            status="Não copiado (sem permissão de escrita no destino)"
+            falhas=$((falhas + 1))
+        elif erro_cp=$(cp -p -- "$caminho" "$destino/" 2>&1); then
+            status="Copiado"
             copiados=$((copiados + 1))
         else
-            status="NÃO copiado - $motivo"
+            status="Não copiado ($erro_cp)"
             falhas=$((falhas + 1))
         fi
 
-        echo "$(preencher "$nome" 30) | $(preencher "$criacao" 32) | $(preencher "$dono" 12) | $status" >> "$relatorio"
-    done
+        echo "$(pad "$nome" 25) | $(pad "$data_arq" 20) | $(pad "$dono" 12) | $status" >> "$relatorio"
+    done < <(find "$origem" -mindepth 1 -maxdepth 1 -print0 | sort -z)
 
     {
-        echo
-        echo "Total de itens: ${#itens[@]}  |  copiados: $copiados  |  não copiados: $falhas"
+        echo "--------------------------------------------------------------------------------"
+        echo "Total copiados: $copiados | Falhas: $falhas"
     } >> "$relatorio"
 
-    echo
-    echo "Backup concluído: $copiados copiado(s) e $falhas não copiado(s)."
-    echo "O relatório foi gravado em: $(realpath "$relatorio")"
+    echo ""
+    echo "Backup finalizado! Copiados: $copiados | Falhas: $falhas"
+    echo "Relatório salvo em: $(realpath "$relatorio")"
 }
 
-
-# ---------------------------------------------------------------
-# e) consumo de recursos por usuário
-# ---------------------------------------------------------------
+# e) Monitoramento de consumo de recursos por usuário
 tarefa_e() {
-    local log usuario home grupos disco mem_kb mem_pct procs agora
-    local achou=0
+    local log usuarios user home grupos disco mem_info
 
-    # tento o /var/log; se não tiver permissão uso um log na pasta atual
-    if touch "$LOG_PADRAO" 2>/dev/null; then
-        log="$LOG_PADRAO"
+    if touch "$LOG_SISTEMA" 2>/dev/null; then
+        log="$LOG_SISTEMA"
     else
         log="$LOG_LOCAL"
-        echo "Sem permissão em $LOG_PADRAO, vou gravar em $log"
+        echo "Sem permissão em /var/log, salvando em $log"
     fi
 
     if [ "$EUID" -ne 0 ]; then
-        echo "Aviso: rodando sem root. O consumo de disco de outros usuários"
-        echo "       pode sair vazio ou incompleto (tente com sudo)."
+        echo "Aviso: executando sem sudo, o uso de disco de outros usuários pode falhar."
     fi
 
-    agora=$(date '+%d/%m/%Y %H:%M:%S')
-    echo "===== Monitoramento de usuários - $agora =====" | tee -a "$log"
+    echo "===== Monitoramento em $(date '+%d/%m/%Y %H:%M:%S') =====" | tee -a "$log"
 
-    # filtro do /etc/passwd: UID >= UID_MINIMO e tira o "nobody"
-    # saída: usuario:home
-    while IFS=: read -r usuario home; do
-        achou=1
+    usuarios=$(awk -F: -v min="$UID_MINIMO" '$3 >= min && $1 != "nobody" {print $1":"$6}' /etc/passwd)
 
-        grupos=$(id -Gn "$usuario" 2>/dev/null)
-        [ -z "$grupos" ] && grupos="(não encontrado)"
+    if [ -z "$usuarios" ]; then
+        echo "Nenhum usuário encontrado para o filtro UID >= $UID_MINIMO." | tee -a "$log"
+        return
+    fi
 
-        # disco: tamanho do home em KB (pode ser parcial se faltar permissão)
-        disco=$(du -sk "$home" 2>/dev/null | cut -f1)
-        if [ -z "$disco" ]; then
-            disco="indisponível"
+    while IFS=: read -r user home; do
+        [ -z "$user" ] && continue
+        grupos=$(id -Gn "$user" 2>/dev/null || echo "indisponível")
+
+        if [ -d "$home" ]; then
+            disco=$(du -sk "$home" 2>/dev/null | awk '{print $1}')
+            if [ -z "$disco" ]; then
+                disco="sem permissão"
+            else
+                disco="${disco} KB"
+            fi
         else
-            disco="${disco} KB"
+            disco="diretório inexistente"
         fi
 
-        # memória e processos: somo a coluna rss (KB) e pmem (%) dos processos
-        # do usuário e conto as linhas
-        read -r mem_kb mem_pct procs <<< "$(ps -u "$usuario" -o rss=,pmem= 2>/dev/null \
-            | awk '{ k += $1; p += $2; n++ } END { printf "%d %.1f %d", k, p, n }')"
+        mem_info=$(ps -u "$user" -o rss=,pmem= 2>/dev/null | awk '
+            BEGIN { rss=0; pmem=0; qtd=0 }
+            { rss+=$1; pmem+=$2; qtd++ }
+            END { printf "%d KB (%.1f%%) - %d processos", rss, pmem, qtd }
+        ')
 
         {
-            echo "Usuário:    $usuario"
-            echo "  Grupos:     $grupos"
-            echo "  Disco:      $disco em $home"
-            echo "  Memória:    $mem_kb KB em uso ($mem_pct% da RAM)"
-            echo "  Processos:  $procs em execução"
-            echo
+            echo "Usuário: $user"
+            echo "  Grupos:    $grupos"
+            echo "  Disco:     $disco ($home)"
+            echo "  Memória:   $mem_info"
+            echo ""
         } | tee -a "$log"
-    done < <(awk -F: -v min="$UID_MINIMO" '$3 >= min && $1 != "nobody" { print $1 ":" $6 }' /etc/passwd)
+    done <<< "$usuarios"
 
-    if [ "$achou" -eq 0 ]; then
-        echo "Nenhum usuário com UID >= $UID_MINIMO foi encontrado." | tee -a "$log"
-    fi
-
-    echo "Log gravado em: $(realpath "$log")"
+    echo "Log atualizado em: $log"
 }
 
-
-# ---------------------------------------------------------------
-# programa principal
-# ---------------------------------------------------------------
-echo "================================================"
-echo "   Tarefas administrativas"
-echo "================================================"
-echo "Responda s ou n para escolher o que será executado."
-echo
+# Execução principal
+echo "========================================="
+echo "       Tarefas do adm"
+echo "========================================="
 
 if perguntar "a) Organizar arquivos de um diretório por extensão?"; then
     tarefa_a
-    echo
+    echo ""
 fi
 
-# b e c dependem da a
-if [ "$ATIVIDADE_A_FEITA" -eq 1 ]; then
-    if perguntar "b) Mostrar quantos arquivos existem em cada pasta?"; then
+if [ "$FEZ_A" -eq 1 ]; then
+    if perguntar "b) Contar arquivos em cada pasta?"; then
         tarefa_b
-        echo
+        echo ""
     fi
-    if perguntar "c) Mostrar os tamanhos em ordem decrescente?"; then
+
+    if perguntar "c) Listar tamanhos em ordem decrescente?"; then
         tarefa_c
-        echo
+        echo ""
     fi
 else
-    echo "As tarefas b e c só podem ser feitas depois da (a), então vou pular."
-    echo
+    echo "Pulando tarefas (b) e (c) pois dependem da (a)."
+    echo ""
 fi
 
-if perguntar "d) Fazer backup de um diretório (com relatório)?"; then
+if perguntar "d) Fazer backup de um diretório com relatório?"; then
     tarefa_d
-    echo
+    echo ""
 fi
 
-if perguntar "e) Registrar o consumo de recursos dos usuários em log?"; then
+if perguntar "e) Registrar consumo de recursos dos usuários em log?"; then
     tarefa_e
-    echo
+    echo ""
 fi
 
-echo "Fim."
+echo "Final da execução."

@@ -1,0 +1,59 @@
+# Como rodar:
+#   chmod +x trabalho_admin.sh
+#   ./trabalho_admin.sh          (a tarefa e funciona melhor com sudo)
+
+Preparação
+bash
+mkdir -p ~/teste/origem/subpasta && cd ~/teste/origem
+echo pdf > "relatório final.pdf"; echo a > nota.txt; echo b > NOTA2.TXT
+head -c 5000 /dev/urandom > foto.jpg
+head -c 20000 /dev/urandom > "minha foto.PNG"
+echo x > planilha.xlsx; echo y > .oculto; echo z > subpasta/dentro.pdf
+cd ~/teste
+
+Antes de tudo, rode bash -n adm.sh para checar a sintaxe. Se tiver shellcheck, rode também.
+
+Perguntas s/n
+Digite talvez ou só ENTER: deve repetir a pergunta.
+Digite S, SIM e Não: devem ser aceitos.
+Use Ctrl+D: deve encerrar com "Entrada encerrada", sem loop infinito.
+Responda n para tudo: só mostra as perguntas e o "Fim".
+
+Tarefa a
+
+Diretório válido: deve dar Movidos: 5 | Ignorados: 1 | Repetidos: 0. Confira com ls que subpasta/dentro.pdf e .oculto não foram mexidos.
+Rodar de novo: deve mover 0 arquivos.
+Nome repetido: recrie nota.txt na raiz e rode de novo. Deve avisar que já existe e não sobrescrever.
+Caminho inválido: um diretório inexistente deve dar erro. Teste também diretório vazio e caminho com ~/teste/origem.
+
+Tarefas b e c
+Se você responde n na (a), as perguntas b e c nem devem aparecer.
+b: deve mostrar pdfs 1, txts 2, imagens 2, total 5. Os "outros tipos na raiz" devem ser 2 (planilha.xlsx e .oculto, porque o find conta ocultos). Confira com ls -A.
+c: a ordem deve ser minha foto.PNG (20000), foto.jpg (5000) e depois os pequenos. Compare com ls -lS imagens txts pdfs.
+
+Tarefa d
+Backup normal: confira com ls -A destino e diff -r. O .oculto deve estar lá e as pastas devem aparecer como "não copiado (não é arquivo comum)".
+Destino inexistente: deve ser criado.
+Origem igual ao destino: deve dar erro, inclusive escrevendo um caminho diferente para o mesmo lugar, como ./origem e origem.
+Relatório: teste com nome informado e com ENTER (nome automático). Ele deve ficar na pasta atual, e o caminho completo aparece no final.
+Conferir o conteúdo: o dono deve bater com stat -c %U arquivo e a data com stat -c %w arquivo. Se o stat mostrar -, o relatório deve mostrar a data de modificação.
+Relatório dentro da origem: rode o script de dentro da pasta de origem. O relatório não deve se copiar nem aparecer na lista.
+Permissões (use usuário comum, porque o root ignora permissões):
+chmod 000 origem/arquivo deve dar "sem permissão de leitura".
+chmod 555 destino deve dar "sem permissão de escrita no destino", e o relatório deve ser gerado mesmo assim.
+Disco cheio (opcional): monte um tmpfs pequeno como destino, com sudo mount -t tmpfs -o size=1k tmpfs destino, para ver a mensagem de erro do cp no relatório.
+
+Tarefa e
+Sem sudo: deve mostrar o aviso e gravar em ./monitoramento_usuarios.log.
+Com sudo: deve gravar em /var/log/monitoramento_usuarios.log.
+Valores: compare com id -Gn usuario, du -sk /home/usuario e ps -u usuario -o rss=.
+Rodar duas vezes: o log deve acumular, não apagar.
+Usuário de teste:
+bash
+sudo useradd -m teste1
+sudo -u teste1 sleep 300 &
+
+Rode a tarefa e veja se o teste1 aparece com 1 processo. Depois remova com sudo userdel -r teste1.
+
+Sem usuário com UID ≥ 1000: num container, por exemplo, deve aparecer a mensagem de "nenhum usuário encontrado". Para ver usuários de sistema, altere UID_MINIMO para 0 temporariamente e volte depois.
+Home inexistente: deve mostrar "diretório inexistente".
